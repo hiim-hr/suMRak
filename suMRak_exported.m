@@ -1010,6 +1010,50 @@ classdef suMRak_exported < matlab.apps.AppBase
             end
         end
 
+        % Removes the pending selection ROI and any strays left by an interrupted draw.
+        function clearSegmenterSelection(app)
+            if ~isempty(app.FreeROI) && isvalid(app.FreeROI)
+                delete(app.FreeROI);
+            end
+            delete(findobj(app.UIAxes_Segmenter, 'Tag', 'SegmenterSelection'));
+            app.FreeROI = [];
+            app.ROI_OperationID = "";
+        end
+
+        % Draws a freehand or polygon selection for an "add"/"remove" operation,
+        % replacing any pending one.
+        function drawSegmenterSelection(app, shape, operation)
+            clearSegmenterSelection(app);
+
+            if operation == "add"
+                roiColor = [0.4660 0.6740 0.1880];
+            else
+                roiColor = [0.6350 0.0780 0.1840];
+            end
+            drawArgs = {'InteractionsAllowed', "reshape", 'FaceAlpha', 0.1, ...
+                'Color', roiColor, 'Tag', 'SegmenterSelection'};
+
+            try
+                if shape == "polygon"
+                    roi = drawpolygon(app.UIAxes_Segmenter, drawArgs{:});
+                else
+                    roi = drawfreehand(app.UIAxes_Segmenter, drawArgs{:});
+                end
+            catch
+                return % Drawing was interrupted
+            end
+
+            % Esc returns an empty Position; an ROI deleted mid-draw comes back invalid.
+            if ~isvalid(roi)
+                return
+            elseif isempty(roi.Position)
+                delete(roi);
+                return
+            end
+            app.FreeROI = roi;
+            app.ROI_OperationID = operation;
+        end
+
         % Preview UIAxes image updating
         function RefreshImagePreview(app)
             app.ExpDimsPreview = size(app.PreviewImageData);
@@ -3585,7 +3629,10 @@ classdef suMRak_exported < matlab.apps.AppBase
 
         % Value changed function: SegmentDropDown
         function SegmentDropDownValueChanged(app, event)
+            
             value = app.SegmentDropDown.Value;
+            % Drop any selection from the previous sequence
+            clearSegmenterSelection(app);
             
             % If 'None' is selected, clear UIaxes, disable controls and return
             if value == "None"
@@ -4626,38 +4673,39 @@ classdef suMRak_exported < matlab.apps.AppBase
         % Button pushed function: FreeButton_Add
         function FreeButton_AddPushed(app, event)
             
-            % Draw freehand ROI
-            app.FreeROI = drawfreehand(app.UIAxes_Segmenter, 'InteractionsAllowed', "reshape", 'FaceAlpha', 0.1, 'Color', [0.4660 0.6740 0.1880]);
-            app.ROI_OperationID = "add";
+            drawSegmenterSelection(app, "freehand", "add");
+
         end
 
         % Button pushed function: FreeButton_Remove
         function FreeButton_RemovePushed(app, event)
             
-            % Draw freehand ROI
-            app.FreeROI = drawfreehand(app.UIAxes_Segmenter, 'InteractionsAllowed', "reshape", 'FaceAlpha', 0.1, 'Color', [0.6350 0.0780 0.1840]);
-            app.ROI_OperationID = "remove";
+            drawSegmenterSelection(app, "freehand", "remove");
+
         end
 
         % Button pushed function: PolyButton_Add
         function PolyButton_AddPushed(app, event)
             
-            % Draw polygon ROI
-            app.FreeROI = drawpolygon(app.UIAxes_Segmenter, 'InteractionsAllowed', "reshape", 'FaceAlpha', 0.1, 'Color', [0.4660 0.6740 0.1880]);
-            app.ROI_OperationID = "add";
+            drawSegmenterSelection(app, "polygon", "add");
+
         end
 
         % Button pushed function: PolyButton_Remove
         function PolyButton_RemovePushed(app, event)
             
-            % Draw polygon ROI
-            app.FreeROI = drawpolygon(app.UIAxes_Segmenter, 'InteractionsAllowed', "reshape", 'FaceAlpha', 0.1, 'Color', [0.6350 0.0780 0.1840]);
-            app.ROI_OperationID = "remove";
+            drawSegmenterSelection(app, "polygon", "remove");
+
         end
 
         % Button pushed function: ConfirmButton
         function ConfirmButtonPushed(app, event)
                         
+            % No pending selection to confirm
+            if isempty(app.FreeROI) || ~isvalid(app.FreeROI)
+                return
+            end
+
             % Update mask using new ROI based on current image displayed -
             % masked or original with overlaid transparent mask
             try
@@ -4665,20 +4713,14 @@ classdef suMRak_exported < matlab.apps.AppBase
                     case 'Brain'
                         switch app.ROI_OperationID
                             case 'add'
-                                try
-                                    added_Mask = app.FreeROI.createMask(app.SegmenterImage);
-                                    app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value) = app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value)|added_Mask;
-                                catch
-                                end
+                                added_Mask = app.FreeROI.createMask(app.SegmenterImage);
+                                app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value) = app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value)|added_Mask;
                                 RefreshImageSegmenter(app);
                             case 'remove'
-                                try
-                                    removed_Mask = app.FreeROI.createMask(app.SegmenterImage);
-                                    temp = app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value);
-                                    temp(removed_Mask) = 0;
-                                    app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value) = temp;
-                                catch
-                                end
+                                removed_Mask = app.FreeROI.createMask(app.SegmenterImage);
+                                temp = app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value);
+                                temp(removed_Mask) = 0;
+                                app.BrainMask(:,:,app.SliceSpinner_Segmenter.Value) = temp;
                                 RefreshImageSegmenter(app);
                         end
                     case 'Hemisphere'
@@ -4781,13 +4823,20 @@ classdef suMRak_exported < matlab.apps.AppBase
                     case 'ROI'
                         % Find selected ROI index
                         index = find(strcmp(app.ROIIdentifiers,app.ROIListListBox.Value));
+                        if isempty(index)
+                            % Keep the selection until an ROI is added
+                            uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, ...
+                                'Add or select an ROI in the ROI list before confirming the selection.', ...
+                                'No ROI Selected', 'Icon', 'warning');
+                            return
+                        end
                         switch app.ROI_OperationID
                             case 'add'
                                 added_Mask = app.FreeROI.createMask(app.SegmenterImage);
                                 if numel(app.ExpDimsSegmenter) ~= 2
                                     app.ROIMask(:,:,app.SliceSpinner_Segmenter.Value,index) = added_Mask|app.ROIMask(:,:,app.SliceSpinner_Segmenter.Value,index);
                                 else
-                                    app.ROIMask(:,:,index) = added_Mask|app.ROIMask(:,:,app.SliceSpinner_Segmenter.Value,index);
+                                    app.ROIMask(:,:,index) = added_Mask|app.ROIMask(:,:,index);
                                 end
                                 RefreshImageSegmenter(app);
                             case 'remove'
@@ -4804,17 +4853,23 @@ classdef suMRak_exported < matlab.apps.AppBase
                                 RefreshImageSegmenter(app);
                         end
                 end
-            catch
+            catch ME
+                % Keep the selection so it can be retried
+                uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, ...
+                    sprintf('The selection could not be applied:\n\n%s', ME.message), ...
+                    'Selection Error');
+                return
             end
+
+            clearSegmenterSelection(app);
         end
 
         % Button pushed function: DeleteButton
         function DeleteButtonPushed(app, event)
-            % Delete current ROI
-            try
-                delete(app.FreeROI)
-            catch
-            end
+           
+            % Discard the pending selection
+            clearSegmenterSelection(app);
+
         end
 
         % Button pushed function: SaveSegmentedDataButton
@@ -6492,14 +6547,27 @@ classdef suMRak_exported < matlab.apps.AppBase
         % Button pushed function: CalculateDSCmapsButton
         function CalculateDSCmapsButtonPushed(app, event)
             
+            % DSC_ABS_UNITS_v1 (2026-10-10): DSC maps in absolute units
+            %   CBF [ml/100 g/min] = 6000 * (Kh/Rho) * max R(t)       (R in 1/s, TR in s)
+            %   CBV [ml/100 g]     = 100  * (Kh/Rho) * int C_t / int C_AIF
+            %   MTT [s]            = 60 * CBV / CBF                   (central volume theorem)
+            %   Kh = (1 - Hct_large)/(1 - Hct_small) and Rho (g/ml) come from
+            %   DSC Advanced Settings (defaults in DSC_mri_getOptions.m).
+            % Requires the patched toolbox file DSC_mri_oSVD.m (OSVD_TR_FIX_v1);
+            % without it oSVD CBF comes out multiplied by TR.
+            % MTT uses the uncorrected CBV (intact BBB). Set the flag below to
+            % true for data with contrast leakage.
+            useLeakageCorrectedCBV = false;
+            fig = app.suMRakSimpleUtilityMRiAnalysisKitUIFigure;
+
             % Draw progress box
-            progress = uiprogressdlg(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure,'Title',"Please wait",...
-                 'Message', "Retrieving data for DSC mapping");
+            progress = uiprogressdlg(fig, 'Title', "Please wait", ...
+                'Message', "Retrieving data for DSC mapping");
             cleanupDlg = suMRak.guardDialog(progress);  %#ok<NASGU>
             drawnow
 
-            % Set options display to 1
-            app.DSCOptions.display = 1;
+            % display = 2 makes the toolbox show the selected AIF voxels and the AIF fit
+            app.DSCOptions.display = 2;
             app.DSCOptions.aif.nSlice = app.AIFExtractionSliceSpinner.Value;
             if app.SVDButton.Value == 1
                 app.DSCOptions.deconv.method = {'SVD'};
@@ -6508,54 +6576,91 @@ classdef suMRak_exported < matlab.apps.AppBase
             elseif app.oSVDButton.Value == 1
                 app.DSCOptions.deconv.method = {'oSVD'};
             end
-            
-            % Get volumetric data and sequence parameters for map
-            % calculation
-            progress.Value = 0.2;
 
+            % Get volumetric data and sequence parameters for map calculation
+            progress.Value = 0.2;
             drop_Value = app.SelectPreMapDropDown.Value;
             p = LookupExperimentParams(app, drop_Value);
             TE = p.TE;
             TR = p.TR;
-            
-            % Calculate and display DSC maps
+
+            if numel(size(app.PreMapImageData)) ~= 4
+                uialert(fig, 'DSC map calculation not possible, data must be 4-dimensional.', ...
+                    'Dimension error', 'Icon', 'error')
+                return
+            end
+
+            % Absolute units need TE and TR in seconds
+            if ~(TE > 0 && TE < 0.2 && TR > 0 && TR < 10)
+                uialert(fig, sprintf(['TE = %g and TR = %g do not look like seconds ' ...
+                    '(expected e.g. TE 0.020, TR 1.5). Absolute CBF scales with 1/TR, ' ...
+                    'so no maps were calculated.'], TE, TR), ...
+                    'Sequence parameter error', 'Icon', 'error')
+                return
+            end
+
+            kh  = app.DSCOptions.par.kh;
+            rho = app.DSCOptions.par.rho;
+            if ~(kh > 0.5 && kh <= 1 && rho > 0.9 && rho < 1.2)
+                uialert(fig, sprintf(['Kh = %g and Rho = %g are outside the physiological ' ...
+                    'range (Kh 0.5-1, Rho 0.9-1.2 g/ml). Set them in DSC Advanced Settings.'], ...
+                    kh, rho), 'Quantification constant error', 'Icon', 'error')
+                return
+            end
+
+            % Calculate maps
             progress.Value = 0.4;
             progress.Message = "Calculating maps...";
-            if numel(size(app.PreMapImageData)) == 4   
-                [cbv,cbf,mtt,cbv_lc,ttp,mask,aif,conc,s0]=DSC_mri_core(app.PreMapImageData, TE, TR, app.DSCOptions); %#ok<ASGLU> 
-                
-                app.MTTData = struct2array(mtt);
-                app.MTTData(isnan(app.MTTData)) = 0;
-                app.MTTData(app.MTTData == inf) = 0;
-                app.CBFData = struct2array(cbf);
-                app.CBFData.map(app.CBFData.map == inf) = 0;
-                app.CBVData = cbv;
-                app.CBVData(app.CBVData == inf) = 0;
-                app.CBVLCData = cbv_lc;
-                app.CBVLCData(app.CBVLCData == inf) = 0;
-
-                switch app.DSCMapDropDown.Value
-                    case 'CBF'
-                        app.PostMapImageData = app.CBFData.map;
-                    case 'CBV'
-                        app.PostMapImageData = app.CBVData;
-                    case 'MTT'
-                        app.PostMapImageData = app.MTTData;
-                end
-                data_dims = size(app.PostMapImageData);
-                app.SliceSpinner_PostMap.Limits = [1, data_dims(3)];              
-                app.SliceSpinner_PostMap.Enable = 'on';
-                app.SliceSpinner_PostMap.Value = 1;
-                app.SliceSlider_PostMap.Limits = [1, data_dims(3)];              
-                app.SliceSlider_PostMap.Enable = 'on';
-                app.SliceSlider_PostMap.Value = 1;
-            else
-                uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, 'DSC map calculation not possible, data must be 4-dimensional.', 'Dimension error')
+            try
+                [cbv, cbf, ~, cbv_lc, ~, mask] = DSC_mri_core(app.PreMapImageData, TE, TR, app.DSCOptions);
+            catch ME
+                uialert(fig, ['DSC map calculation failed: ' ME.message], ...
+                    'DSC error', 'Icon', 'error')
+                return
             end
-            
+
+            % Convert to absolute units
+            methodField = lower(app.DSCOptions.deconv.method{1});   % svd | csvd | osvd
+            scale = kh / rho;
+            cbfStruct = cbf.(methodField);
+            CBFabs   = 6000 * scale * cbfStruct.map;   % ml/100 g/min
+            CBVabs   = 100 * cbv;                      % ml/100 g (DSC_mri_cbv already applies Kh/Rho)
+            CBVLCabs = 100 * scale * cbv_lc;           % ml/100 g (DSC_mri_cbv_lc does not apply Kh/Rho)
+            if useLeakageCorrectedCBV
+                MTTs = 60 * CBVLCabs ./ CBFabs; %#ok
+            else
+                MTTs = 60 * CBVabs ./ CBFabs;
+            end
+            CBFabs(~isfinite(CBFabs))     = 0;
+            CBVabs(~isfinite(CBVabs))     = 0;
+            CBVLCabs(~isfinite(CBVLCabs)) = 0;
+            MTTs(~isfinite(MTTs) | CBFabs <= 0) = 0;
+
+            cbfStruct.map = CBFabs;
+            app.CBFData   = cbfStruct;
+            app.CBVData   = CBVabs;
+            app.CBVLCData = CBVLCabs;
+            app.MTTData   = MTTs;
+
+            switch app.DSCMapDropDown.Value
+                case 'CBF'
+                    app.PostMapImageData = app.CBFData.map;
+                case 'CBV'
+                    app.PostMapImageData = app.CBVData;
+                case 'MTT'
+                    app.PostMapImageData = app.MTTData;
+            end
+            data_dims = size(app.PostMapImageData);
+            app.SliceSpinner_PostMap.Limits = [1, data_dims(3)];
+            app.SliceSpinner_PostMap.Enable = 'on';
+            app.SliceSpinner_PostMap.Value = 1;
+            app.SliceSlider_PostMap.Limits = [1, data_dims(3)];
+            app.SliceSlider_PostMap.Enable = 'on';
+            app.SliceSlider_PostMap.Value = 1;
+
             % Set interactions on UIAxes
             app.UIAxes_PreMap.Interactions = [regionZoomInteraction zoomInteraction];
-            
+
             app.DSCMapDropDown.Enable = 'on';
             app.TurboButton_PostMap.Enable = 'on';
             app.GreyscaleButton_PostMap.Enable = 'on';
@@ -6566,18 +6671,26 @@ classdef suMRak_exported < matlab.apps.AppBase
             if isstring(app.ExportFolderPath)
                 app.ExportDataButton_Map.Enable = 'on';
             end
-            
+
             % Display maps
             progress.Value = 0.8;
             progress.Message = "Displaying mapping results";
-
             RefreshImagePostMap(app);
-
-            % close the dialog box
             progress.Value = 1;
             progress.Message = "Done!";
+            close(progress)
 
-            
+            % Summary
+            inBrain = logical(mask) & CBFabs > 0;
+            if any(inBrain(:))
+                medCBF = median(CBFabs(inBrain));
+                medCBV = median(CBVabs(inBrain));
+                medMTT = median(MTTs(inBrain));
+                msg = sprintf(['Whole-brain medians (%s, Kh %.2f, Rho %.2f):\n' ...
+                    'CBF %.0f ml/100 g/min\nCBV %.1f ml/100 g\nMTT %.1f s'], ...
+                    app.DSCOptions.deconv.method{1}, kh, rho, medCBF, medCBV, medMTT);
+                    uialert(fig, msg, 'DSC quantification summary', 'Icon', 'info')
+            end
         end
 
         % Value changed function: DSCMapDropDown
@@ -8835,12 +8948,12 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.SVDButton = uiradiobutton(app.MethodButtonGroup);
             app.SVDButton.Text = 'SVD';
             app.SVDButton.Position = [22 65 52 22];
-            app.SVDButton.Value = true;
 
             % Create cSVDButton
             app.cSVDButton = uiradiobutton(app.MethodButtonGroup);
             app.cSVDButton.Text = 'cSVD';
             app.cSVDButton.Position = [22 38 52 22];
+            app.cSVDButton.Value = true;
 
             % Create oSVDButton
             app.oSVDButton = uiradiobutton(app.MethodButtonGroup);

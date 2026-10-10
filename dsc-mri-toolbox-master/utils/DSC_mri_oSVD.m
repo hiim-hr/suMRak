@@ -1,34 +1,31 @@
 function [res_osvd]=DSC_mri_oSVD(conc,aif,mask,options)
-% ultima modifica: Marco Castellaro 10/03/2013
-
-%Funzione del pacchetto DSC_mri - DSC_mri_cbf
-%Autore: Castellaro Marco - Universit� di Padova - DEI
+% DSC_mri_oSVD - block-circulant SVD deconvolution with oscillation-index
+% regularisation (oSVD; Wu et al., Magn Reson Med 2003;50:164-174).
 %
-%Calcola le mappe parametriche di Cerebral Blood Flow (CBF) per un soggetto
-%e per la deconvoluzione utilizza il metodo della SINGULAR VALUE
-%DECOMPOSITION versione BLOCK-CIRCULANT con Indice di oscillazione
+% suMRak patch OSVD_TR_FIX_v1 (2026-10-10):
+%   The original toolbox computed the residue as V*W1*(U'*c) without the
+%   1/TR factor that DSC_mri_SVD and DSC_mri_cSVD apply, so the oSVD CBF
+%   map was CBF*TR instead of CBF (1/s). The factor is added below. The
+%   oscillation index is scale-invariant, so the selected truncation per
+%   voxel is unchanged.
 %
-%Parametri in ingresso - conc (Matrice 4D), contiene gli andamenti delle
-%                        concentrazioni DSC di tutti i voxel.
-%                      - aif, andamento delle concentrazioni nel sito
-%                        scelto come arteriale
-%                      - mask (Matrice 3D), contiene la matrice utilizzata
-%                        per mascherare il volume cerebrale da analizzare
-%Options � la sruct che contiene le opzioni del metodo, quelli
-%significativi sono:
+% Inputs
+%   conc    - 4D concentration (Delta R2 or R2*) curves [nR x nC x nS x nT]
+%   aif     - arterial input function [1 x nT] or [nT x 1]
+%   mask    - 3D logical mask
+%   options - toolbox options; uses options.tr, options.deconv.oSVD.*
 %
-%options.deconv.osvd.OI -       Obscillation index - default 0.035
-%
-%options.deconv.SVD.residual - se a 1 produce in uscita anche la matrice 4D
-%                              dei residui, altrimenti non vengono
-%                              calcolati
+% Output
+%   res_osvd.map      - max of residue function = CBF in 1/s (when TR in s)
+%   res_osvd.OI       - oscillation index of the accepted residue
+%   res_osvd.residual - residue functions (if options.deconv.oSVD.residual)
 
 if options.display > 1
     disp('    Method: oSVD');
     disp(['    OI: ' num2str(options.deconv.oSVD.OIthres,'%1.3f') ]);
 end
 
-% 1) Creo la matrice G
+% 1) Block-circulant AIF matrix (zero padded to 2*nT)
 nTpad=2*options.nT;
 columnG=zeros(nTpad,1);
 columnG(1)=aif(1);
@@ -44,11 +41,10 @@ for k=2:nTpad
 end
 
 G=toeplitz(columnG,rowG);
-OIthres=options.deconv.oSVD.OIthres;    % threshold del 10% con in Ostergaard e Calamante
+OIthres=options.deconv.oSVD.OIthres;
 OIcounter=options.deconv.oSVD.OIcounter;
 
-% 3) Applico la Ginv per calcolare la funzione residuo e il CBF di ciascun
-%    voxel.
+% 2) Residue function and CBF for each voxel
 res_osvd.map=zeros(options.nR,options.nC,options.nS);
 res_osvd.OI=zeros(options.nR,options.nC,options.nS);
 if options.deconv.oSVD.residual
@@ -69,26 +65,24 @@ for r=1:options.nR
     for c=1:options.nC
         for s=1:options.nS
             if mask(r,c,s)
-                % Calcolo la funzione residuo
                 vettConc=zeros(nTpad,1);
                 vettConc(1:options.nT)=reshape(conc(r,c,s,:),options.nT,1);
                 W1 = W;
-                for threshold=5:5:95;
-                    
+                for threshold=5:5:95
                     W1(S<threshold/100*S(1,1))=0;
-                    vettRes=V*W1*(U'*vettConc);
+                    % OSVD_TR_FIX_v1: 1/TR added (was V*W1*(U'*vettConc))
+                    vettRes=(1/options.tr)*V*W1*(U'*vettConc);
                     O=0;L=length(vettRes);
                     for j1=3:L
                         O=O+abs(vettRes(j1)-2*vettRes(j1-1)+vettRes(j1-2));
                     end
                     OI=1/L*1/max(vettRes)*O;
-                    
+
                     if OI<OIthres(OIcounter)
                         break
                     end
                 end
-                
-                
+
                 res_osvd.map(r,c,s)=max(vettRes);
                 res_osvd.OI(r,c,s)=OI;
                 if options.deconv.oSVD.residual
@@ -101,6 +95,5 @@ end
 if options.waitbar
     delete(hw_osvd)
 end
-
 
 end

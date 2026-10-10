@@ -144,43 +144,50 @@ classdef DSCSettings_exported < matlab.apps.AppBase
 
         % Button pushed function: ResetToDefaultButton
         function ResetToDefaultButtonPushed(app, event)
-            % Set label values to default option values
+            
+            % DSC_DEFAULTS_v1 (2026-10-10): rodent / absolute-unit defaults,
+            % identical to the patched DSC_mri_getOptions.m (SUMRAK_DEFAULTS_v1).
             % Image
-            app.ConcentrationButton.Value = 0;
-            % Mask
-            app.MaskNrVoxelsEditField.Value = 300;
-            % S0
+            app.SignalButton.Value = true;
+            % Mask (data are usually brain-extracted already)
+            app.MaskNrVoxelsEditField.Value = 50;
+            % S0 (the two "Vox. Nr." fields are numbers of baseline time points)
             app.S0ThresholdEditField.Value = 0.05;
             app.S0MinVoxNrEditField.Value = 3;
-            app.S0MaxVoxNrEditField.Value = 12;
+            app.S0MaxVoxNrEditField.Value = 29;
             % AIF
             app.EnableAIFCheckBox.Value = 1;
-            app.AIFROIMinorSemiaxisEditField.Value = 0.15;
-            app.AIFROIMajorSemiaxisEditField.Value = 0.35;
+            app.AIFROIMinorSemiaxisEditField.Value = 0.5;
+            app.AIFROIMajorSemiaxisEditField.Value = 0.5;
             app.AIFMinVoxNrEditField.Value = 4;
             app.AIFMaxVoxNrEditField.Value = 6;
             app.AIFRecirculationCorrectionCheckBox.Value = 1;
-            app.VoxelDiscardFractionAUCEditField.Value = 0.4;
+            app.VoxelDiscardFractionAUCEditField.Value = 0;
             app.VoxelDiscardFractionTTPEditField.Value = 0.4;
             app.VoxelDiscardFractionRegularityEditField.Value = 0.05;
             app.ClusterThresholdPeakTTPEditField.Value = 0.04;
             % Proportionality constants
-            app.KhEditField.Value = 1;
-            app.RhoEditField.Value = 1;
+            %   Kh  = (1 - Hct_large)/(1 - Hct_small); 0.81 = C57BL/6J (Mazzaccara 2008)
+            %         with rat brain/large-vessel Hct ratio 0.70 (Cremer & Seville 1983)
+            %   Rho = brain density 1.04 g/ml (Rempp 1994)
+            app.KhEditField.Value = 0.81;
+            app.RhoEditField.Value = 1.04;
             app.KvoiEditField.Value = 1;
-            % Concentration
+            % Concentration correction: 1.5 T gradient-echo blood coefficients,
+            % not valid for spin echo or 7 T; keep off
             app.ConcentrationCorrectionCheckBox.Value = 0;
             app.aEditField.Value = 0.0076;
-            app.bEditField.Value = 0.00057;
+            app.bEditField.Value = 0.000574;
             app.rEditField.Value = 0.044;
             % Deconvolution
             app.SVDThresholdEditField.Value = 0.2;
             app.cSVDThresholdEditField.Value = 0.1;
             app.oSVDThresholdEditField.Value = 0.035;
             app.oSVDCounterEditField.Value = 1;
-            app.SaveSVDResidualsCheckBox.Value = 1;
-            app.SavecSVDResidualsCheckBox.Value = 1;
-            app.SaveoSVDResidualsCheckBox.Value = 1;
+            app.SaveSVDResidualsCheckBox.Value = 0;
+            app.SavecSVDResidualsCheckBox.Value = 0;
+            app.SaveoSVDResidualsCheckBox.Value = 0;
+            
         end
 
         % Button pushed function: ApplySettingsButton

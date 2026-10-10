@@ -1,40 +1,27 @@
 function [conc,S0map,bolus]=DSC_mri_conc(volumes,mask,options)
-% ultima modifica: Denis Peruzzo 07/06/2010
-
-%Funzione del pacchetto DSC_mri - DSC_mri_conc
-%Autore: Castellaro Marco - Universit� di Padova - DEI
-%Data:
+% DSC_mri_conc - concentration (Delta R2 / R2*) curves and S0 maps.
+%   conc = -(kvoi/TE) * log(S(t)/S0)
 %
-%Calcola le concentrazioni e le mappe di s0 in esami DSC-MRI.
+% suMRak patch S0_SLICE_FIX_v1 (2026-10-10), in DSC_mri_S0 below:
+%   1) The slice-mean signal used to detect bolus arrival indexed
+%      volumes(... + nS*(s-1)) instead of volumes(... + nR*nC*(s-1)), so
+%      every slice's arrival was detected on shifted slice-1 data. Fixed.
+%   2) Slices with an empty mask (e.g. a blank last slice after brain
+%      extraction) produced NaN means and a spurious bolus position of 2,
+%      which then entered DSC_mri_cbv_lc through min(bolus)/mean(bolus).
+%      Empty slices are now skipped and given the median valid position.
+%   3) nSamplesMax is capped at nT-1 so the search cannot index past the
+%      end of the series.
 %
-%Parametri in ingresso:
-% - volumes (matrice 4D) che contiene gli andamenti del
-%   segnale DSC di tutti i voxel.
-% - mask (matrice 3D) contiene la matrice per mascherare i voxel non di
-%   interesse per lo studio
+% Inputs
+%   volumes - 4D signal [nR x nC x nS x nT]
+%   mask    - 3D mask
+%   options - uses par.kvoi, te, S0.nSamplesMin/Max, S0.thresh, display, waitbar
 %
-%Options � la sruct che contiene le opzioni del metodo, quelli
-%significativi sono:
-%
-% par.kvoi - Costante di proporzionalit� per il calcolo della
-%            concentrazione di tracciante nel VOI, per default �
-%            considerata non nota e posta a 1.
-%
-% S0 - serie di parametri per individuare la soglia di calcolo di S0
-% S0.nSamplesMin  - n� di campioni che considero sicuramente acquisiti
-%                   prima dell'iniezione
-% S0.nSamplesMax  - n� di campioni dopo il quale mi fermo in ogni caso
-% S0.thresh;      - Aggiungo un campione se la sua diff. dalla media �
-%                   minore della soglia
-%
-%options.display - livello 1 Mostra l'avanzamento dell'elaborazione
-%                - livello 2 Mostra le mappe di S0 e il segnale medio su
-%                  cui lo si � stimato
-%
-%Parametri in uscita:
-% - conc: matrice 4D delle concentrazioni
-% - S0map: matrice 3D degli S0
-
+% Outputs
+%   conc  - 4D concentration curves (1/s when TE is in s)
+%   S0map - 3D baseline signal
+%   bolus - per-slice number of baseline samples used for S0
 
 if options.display > 0
     disp(' ')
@@ -56,8 +43,6 @@ for t=1:options.nT
         waitbar((t-1)/options.nT,hw)
     end
     step1=volumes(ind+k*(t-1))./S0map(ind);
-    %step2=step1.*(step1<1);
-    %step3=step2+(step2==0);
     conc(ind+k*(t-1))=-(options.par.kvoi/options.te).*log(step1);
 end
 
@@ -69,46 +54,43 @@ end
 
 %%
 function [S0map,bolus]=DSC_mri_S0(volumes,mask,options)
-%Funzione del pacchetto DSC_mri - DSC_mri_S0
-%Autore: Castellaro Marco - Universit� di Padova - DEI
+% Bolus arrival and S0:
+% 1) On the slice-mean signal, start with the first nSamplesMin samples and
+%    keep adding the next sample while its relative difference from the
+%    running mean is below S0.thresh (stop at nSamplesMax). The last
+%    accepted sample is dropped (conservative).
+% 2) S0 = mean of those baseline samples, voxel by voxel.
 
-% La funzione calcola l'istante di iniezione del bolo e l'S0 a partire dai
-% dati.
-% 1) sull'andamento medio calcolo l'istante di iniezione del bolo: calcolo
-%    la media dei primi n campioni e aggiungo l'n+1 se la sua differenza
-%    percentuale dalla media � inferiore ad una data soglia.
-% 2) calcolo S0 come la media dei primi n campioni per tutti i voxel.
-
-% Definizione dei parametri
 nSamplesMin=options.S0.nSamplesMin;
-% n� di campioni che considero sicuramente acquisiti prima dell'iniezione.
-nSamplesMax=options.S0.nSamplesMax;
-% n� di campioni dopo il quale mi fermo in ogni caso.
+nSamplesMax=min(options.S0.nSamplesMax, options.nT-1);
 thresh=options.S0.thresh;
-% Aggiungo un campione se la sua diff dalla media � minore della soglia.
 
-% 1) calcolo dell'istante di iniezione del bolo
-% 1.1) calcolo dell'andamento medio
-
-mean_signal=zeros(size(options.time));
+S0map=zeros(options.nR,options.nC,options.nS);
+bolus=nan(1,options.nS);
+mean_signal=nan(options.nS,options.nT);
 
 if options.waitbar
-    hw=waitbar(0,'Retriving S0...');
+    hw=waitbar(0,'Retrieving S0...');
 end
+sliceOffset=options.nR*options.nC;          % S0_SLICE_FIX_v1
+volOffset=options.nR*options.nC*options.nS;
 for s=1:options.nS
+    indMask=find(mask(:,:,s));
+    if isempty(indMask)
+        continue
+    end
     for t=1:options.nT
         if options.waitbar
             waitbar((options.nT*(s-1)+(t-1))/(options.nT*options.nS),hw);
         end
-        indMask=find(mask(:,:,s));
-        mean_signal(s,t)=mean(volumes(indMask+(options.nR*options.nC*options.nS)*(t-1)+(options.nS*(s-1))));
-        
-        clear('temp','indMask');
+        mean_signal(s,t)=mean(volumes(indMask+volOffset*(t-1)+sliceOffset*(s-1)));
     end
 end
 
 for s=1:options.nS
-    % 1.2) calcolo dell'istante di iniezione del bolo
+    if all(isnan(mean_signal(s,:)))
+        continue   % empty slice: S0 stays 0, bolus filled in below
+    end
     ciclo=true;
     pos=nSamplesMin;
     while ciclo
@@ -117,52 +99,50 @@ for s=1:options.nS
             pos=pos+1;
         else
             ciclo=false;
-            pos=pos-1; % Scelta conservativa, non considero
-            % l'ultimo campione prima dell'iniezione
+            pos=pos-1; % conservative: drop the last sample before injection
         end
         if pos==nSamplesMax
             ciclo=false;
             pos=pos-1;
         end
     end
-    
+
     if (options.display > 2)||((s==round(0.5*options.nS))&&options.display > 1)
-        hf_s0(s)=figure();
-        figure(hf_s0(s))
+        hf_s0=figure();
         subplot(1,2,1)
         plot(options.time,mean_signal(s,:),'b+-')
         hold on
         plot(options.time(pos),mean_signal(s,pos),'ro')
-        %legend('Mean Signal','Final sample time used to calc S0')
         xlabel(['S0 computed from first ' num2str(pos) ' samples.'])
         xlim([options.time(1) options.time(end)])
         title(['Slice ' num2str(s) '/' num2str(options.nS) ' - bolus arrival time'])
-    end
-    
-    % 2) Calcolo di S0
-    S0map(:,:,s)=mask(:,:,s).*mean(volumes(:,:,s,1:pos),4);
-   
-    
-    if (options.display > 2)||((s==round(0.5*options.nS))&&options.display > 1)
-        figure(hf_s0(s))
         subplot(1,2,2)
-        imagesc(S0map(:,:,s)),colorbar
+        imagesc(mask(:,:,s).*mean(volumes(:,:,s,1:pos),4)),colorbar
         title('S0')
-    end
-    bolus(s) = pos;
-end
-if options.display > 2
-    pause()
-    for cont_h=1:length(hf_s0)
-        try
-            close(hf_s0(cont_h))
+        if options.display > 2
+            pause()
+            try
+                close(hf_s0)
+            catch
+            end
         end
     end
+
+    S0map(:,:,s)=mask(:,:,s).*mean(volumes(:,:,s,1:pos),4);
+    bolus(s)=pos;
 end
+
+valid=~isnan(bolus);
+if any(valid)
+    bolus(~valid)=round(median(bolus(valid)));
+else
+    bolus(:)=nSamplesMin;
+end
+
 if options.waitbar
     try
         delete(hw);
+    catch
     end
 end
 end
-
