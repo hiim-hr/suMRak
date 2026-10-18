@@ -1500,15 +1500,27 @@ classdef suMRak_exported < matlab.apps.AppBase
                         case "Standard"
                             OrigIndex = app.SavedTable.OrigIndex(app.SelectmovingDropDown.Value);
                             exp_ID = append(app.SelectmovingDropDown.Value, '_Registered');
-                            selection = uiconfirm(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure,['Save the fixed data mask along with the registered image data? If the fixed data mask is not saved, registration image data will' ...
-                            ' need to be segmented again.'],'Save Fixed Data Mask?', 'Icon','question', 'Options', {'Save Mask','Save without Mask'}, 'DefaultOption', 1);
+
+                            % Only offer the mask if it has content and matches the registered grid
+                            mask_Valid = ~isempty(app.RegisteredMask) && any(app.RegisteredMask(:)) ...
+                                && isequal(size(app.RegisteredMask), size(image_Data));
+                            if mask_Valid
+                                selection = uiconfirm(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure,['Save the fixed data mask along with the registered image data? If the fixed data mask is not saved, registration image data will' ...
+                                ' need to be segmented again.'],'Save Fixed Data Mask?', 'Icon','question', 'Options', {'Save Mask','Save without Mask'}, 'DefaultOption', 1);
+                            else
+                                selection = uiconfirm(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure,['The fixed data has no brain mask covering the registered slices, so no mask can be saved with the registered image data. ' ...
+                                'Save without mask?'],'No Fixed Data Mask', 'Icon','warning', 'Options', {'Save without Mask','Cancel'}, 'DefaultOption', 1, 'CancelOption', 2);
+                            end
                             switch selection
                                 case 'Save Mask'
                                     saved_BrainMask = app.RegisteredMask;
                                     image_Data = image_Data.*app.RegisteredMask;
                                 case 'Save without Mask'
                                     saved_BrainMask = false(size(image_Data));
+                                case 'Cancel'
+                                    return
                             end
+
                             hemi_Mask = false(1);
                             roi.Mask = false(1);
                             roi.ID = {'None'};
@@ -5377,6 +5389,9 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.SelectfixedDropDown.Value = "None";
             app.RegistrationSliceLimitsTextArea.Value = '';
 
+            % The shown result no longer matches the selections SaveData reads
+            app.SaveRegisteredDataButton.Enable = 'off';
+
             switch app.ChooseRegistrationTypeDropDown.Value
                 case "Time-Series Alignment"
                     app.StageSettings = suMRak.defaultStageOfType("Euler3D");
@@ -5846,6 +5861,28 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.PreRegistrationFixedImage = fixed_Image;
             fixed_Image_py = py.numpy.array(fixed_Image);
 
+            % Trim the fixed mask to the same frame and slices as the fixed image.
+            % Done here because the parameter block below overwrites dim3_start/dim3_end.
+            registered_Mask = [];
+            if app.ChooseRegistrationTypeDropDown.Value == "Standard"
+                if ndims(fixed_Mask) == app.FixedNDims
+                    switch app.FixedNDims
+                        case 5
+                            fixed_Mask = squeeze(fixed_Mask(:,:,:,str2double(dim4),str2double(dim5)));
+                        case 4
+                            fixed_Mask = squeeze(fixed_Mask(:,:,:,str2double(dim4)));
+                    end
+                end
+                try
+                    registered_Mask = subvolume(fixed_Mask,[nan,nan,nan,nan,dim3_start,dim3_end]);
+                catch
+                    registered_Mask = [];
+                end
+                if ~isequal(size(registered_Mask), size(fixed_Image))
+                    registered_Mask = [];
+                end
+            end
+
             if contains(start_instr, 'p') == 1 % If there is parameter image instruction set
 
                 % Get parameter slice dimension indexes, create numpy array
@@ -5913,10 +5950,8 @@ classdef suMRak_exported < matlab.apps.AppBase
                     'Registration notice', 'Icon', 'warning');
             end
             
-            % In case of standard registration, concatenate mask
-            if app.ChooseRegistrationTypeDropDown.Value == "Standard"
-                app.RegisteredMask = subvolume(fixed_Mask,[nan,nan,nan,nan,dim3_start,dim3_end]);
-            end
+            % Keep the fixed mask trimmed above for saving with the registered data
+            app.RegisteredMask = registered_Mask;
             
 
             dims_reg = size(app.RegisteredImageData);
