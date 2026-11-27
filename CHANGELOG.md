@@ -2,6 +2,60 @@
 
 All notable changes to suMRak are documented in this file.
 
+## [1.1.1] – 2026-11-28
+
+### Highlights
+- **Per-slice time-series alignment inside the brain.** Time-Series Alignment measures a row and column shift for each slice of each frame inside a brain mask, against the mean of the baseline frames, and applies it to the unmasked data. The 1.1.0 whole-volume alignment is still available as *Rigid 3D*.
+- **DSC maps in absolute units.** CBF is in ml/100 g/min, CBV in ml/100 g and MTT in seconds. The DSC toolbox has rodent defaults, and TE, TR, Kh and Rho are checked before calculation.
+
+### Added
+- **Registration tab, Time-Series Alignment**
+  - *Alignment Options* panel with *Motion Model* (Per-slice translation, Rigid 3D), *Reference* (Mean of frames 1 to N, Frame N only), *Interpolation* (Cubic, Linear), *Load Brain Mask* and *Mask Output*.
+  - *Load Brain Mask* reads a NIfTI brain mask or an exported segmented series, oriented like the Segmenter's external mask. A label shows which mask the next alignment will use.
+  - After a per-slice alignment, an alert gives the largest shift and its frame, how many slices took the mean shift of the others, and the late shift of each slice.
+- **Parameter Maps tab, DSC**
+  - Map calculation stops with an alert when TE and TR don't look like seconds, or Kh and Rho fall outside the physiological range (Kh 0.5–1, Rho 0.9–1.2 g/ml).
+  - A whole-brain median summary of CBF, CBV and MTT after each calculation.
+
+### Changed
+
+#### Time-Series Alignment: whole volume → per slice
+
+**Before (v1.1.0):**
+- Each frame was registered onto a single reference frame with one Euler3D transform, using mutual information over the whole image, and resampled with linear interpolation.
+- The metric included tissue outside the brain. In two mouse DSC scans, signal changes there during and after the bolus pulled the alignment, and late frames ended up shifted by up to about half a voxel past the brain's real position.
+- Translation along the slice axis was free, which mixed neighbouring slices.
+
+**Now (default: Per-slice translation):**
+- Each slice of each frame gets its own row and column shift, measured at least 2 voxels inside the brain mask with an intensity scale, so contrast passage isn't taken for motion. Slices with fewer than 300 usable voxels take the mean shift of the others. Settings are in `sliceAlignSettings`.
+- The reference is the mean of frames 1 to N, which are not moved, or frame N alone. The mean needs N of 5 or more. 5D data uses frame N only.
+- The brain mask is the one loaded with *Load Brain Mask* or, otherwise, the one saved with the selected series. Per-slice translation needs a mask; without one, an alert suggests *Rigid 3D*.
+- Shifts are always applied to unmasked data. A masked series is aligned from its original scan, found through `OrigIndex`, and alignment stops if that scan can't be found or doesn't match. The mask is applied after shifting, so voxels crossing the mask edge keep their real signal.
+- Rotation, through-plane motion and changes in distortion are not corrected.
+- *Rigid 3D* is the 1.1.0 alignment, with the new *Reference* and *Interpolation* options. With *Frame N only* and *Linear*, its output is identical to 1.1.0.
+
+#### Saving aligned data
+- A result aligned with *Mask Output* on is saved with its brain mask, plus the hemisphere and ROI masks when the mask came from the selected series. Aligned series used to be saved with empty masks.
+
+#### DSC
+- CBF = 6000·(Kh/Rho)·max R(t) in ml/100 g/min, CBV and leakage-corrected CBV in ml/100 g, and MTT = 60·CBV/CBF in seconds. The maps used to be in the toolbox's own units.
+- `DSC_mri_getOptions` has rodent, brain-extracted defaults: Kh 0.81, Rho 1.04, a 50-voxel mask minimum, up to 28 baseline samples, whole-slice AIF search without AUC discard, cSVD only and residuals off. Its comments are in English.
+- cSVD is the default method, and *Reset to Default* in DSCSettings matches the new toolbox defaults.
+- Toolbox errors during map calculation show an alert instead of crashing.
+- The toolbox runs without console output (`display = 0`). The maps are unchanged.
+
+### Fixed
+- **DSC toolbox:** `DSC_mri_oSVD` was missing 1/TR, so oSVD CBF was multiplied by TR.
+- **DSC toolbox:** `DSC_mri_conc` detected bolus arrival on shifted data, because the slice offset used nS instead of nR·nC. It now also skips empty slices and caps `nSamplesMax` at nT − 1.
+- **Segmenter:** *Confirm* and *Delete* in the selection tools didn't remove the freehand or polygon ROI. Nothing cleared it after 1.1.0, when `RefreshImageSegmenter` stopped calling `imshow`. A new draw now replaces a pending selection, Esc cancels cleanly and switching sequence drops it. *Confirm* in ROI mode with no ROI in the list warns instead of failing silently, and other errors show an alert.
+- **Segmenter:** adding a selection to any ROI but the first didn't work on 2D data.
+- **Registration:** *Save Mask* on a Standard registration with a parameter map failed with "Arrays have incompatible sizes" or, when the slice counts matched, silently took the mask from the wrong slices. The fixed mask was trimmed with the parameter map's slice range. It is now trimmed together with the fixed image, using the same dim4/dim5 frame for 4D/5D masks.
+- **Registration:** *Save Mask* is only offered when the mask has content and matches the registered data. Otherwise a dialog offers to save without the mask or cancel, instead of crashing or zeroing the volume with an empty mask.
+- **Registration:** changing the registration type, or the series selected for Time-Series Alignment, disables *Save Registered Data* until the next run. Before, a result could be saved under the name and parameters of data selected afterwards.
+
+### Known issues
+- Absolute DSC values depend strongly on the AIF selection and the SVD threshold. Check CBV and MTT for plausibility before relying on absolute CBF.
+
 ## [1.1.0] – 2026-09-27
 
 ### Highlights
@@ -93,4 +147,5 @@ All notable changes to suMRak are documented in this file.
 - The Segmenter "up" helper view can go blank after zooming the main axes. The "down" view is unaffected.
 - The Segmenter axes can resize incorrectly after the perspective view is toggled.
 
+[1.1.1]: https://github.com/hiim-hr/suMRak/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/hiim-hr/suMRak/compare/v1.0.0...v1.1.0
