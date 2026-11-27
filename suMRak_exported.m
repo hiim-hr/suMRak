@@ -120,6 +120,32 @@ classdef suMRak_exported < matlab.apps.AppBase
         UIAxes_SegmenterHelperUp        matlab.ui.control.UIAxes
         UIAxes_Segmenter                matlab.ui.control.UIAxes
         RegistrationTab                 matlab.ui.container.Tab
+        TimeSeriesAlignmentPanel        matlab.ui.container.Panel
+        AlignmentOptionsPanel           matlab.ui.container.Panel
+        MaskOutputCheckBox_TimeAlignment  matlab.ui.control.CheckBox
+        LoadBrainMaskButton_TimeAlignment  matlab.ui.control.Button
+        BrainMaskLabel_TimeAlignment    matlab.ui.control.Label
+        InterpolationDropDown_TimeAlignment  matlab.ui.control.DropDown
+        InterpolationLabel              matlab.ui.control.Label
+        ReferenceDropDown_TimeAlignment  matlab.ui.control.DropDown
+        ReferenceLabel                  matlab.ui.control.Label
+        MotionModelDropDown_TimeAlignment  matlab.ui.control.DropDown
+        MotionModelLabel                matlab.ui.control.Label
+        AdditionalDimensionControlsPanel  matlab.ui.container.Panel
+        Dim5Slider_TimeAlignmentControl  matlab.ui.control.Slider
+        Dim5SliderLabel_TimeAlignmentControl  matlab.ui.control.Label
+        Dim5Spinner_TimeAlignmentControl  matlab.ui.control.Spinner
+        Dim4Slider_TimeAlignmentControl  matlab.ui.control.Slider
+        Dim4SliderLabel_TimeAlignmentControl  matlab.ui.control.Label
+        Dim4Spinner_TimeAlignmentControl  matlab.ui.control.Spinner
+        ReferenceDataPointNLabel        matlab.ui.control.Label
+        Dim5Spinner_TimeAlignmentReference  matlab.ui.control.Spinner
+        Dim5Spinner_TimeAlignmentReferenceLabel  matlab.ui.control.Label
+        Dim4Spinner_TimeAlignmentReference  matlab.ui.control.Spinner
+        Dim4Spinner_TimeAlignmentReferenceLabel  matlab.ui.control.Label
+        AlignDataButton                 matlab.ui.control.Button
+        SelectTimeAlignmentDropDown     matlab.ui.control.DropDown
+        SelectTimeAlignmentLabel        matlab.ui.control.Label
         ReferenceFixedViewDropDown      matlab.ui.control.DropDown
         ShowReferenceFixedCheckBox      matlab.ui.control.CheckBox
         StandardAtlasRegistrationPanel  matlab.ui.container.Panel
@@ -141,22 +167,6 @@ classdef suMRak_exported < matlab.apps.AppBase
         RegistrationViewerButton        matlab.ui.control.Button
         ManualInstructionInputCheckBox  matlab.ui.control.CheckBox
         RegisterButton                  matlab.ui.control.Button
-        TimeSeriesAlignmentPanel        matlab.ui.container.Panel
-        AdditionalDimensionControlsPanel  matlab.ui.container.Panel
-        Dim5Slider_TimeAlignmentControl  matlab.ui.control.Slider
-        Dim5SliderLabel_TimeAlignmentControl  matlab.ui.control.Label
-        Dim5Spinner_TimeAlignmentControl  matlab.ui.control.Spinner
-        Dim4Slider_TimeAlignmentControl  matlab.ui.control.Slider
-        Dim4SliderLabel_TimeAlignmentControl  matlab.ui.control.Label
-        Dim4Spinner_TimeAlignmentControl  matlab.ui.control.Spinner
-        ReferenceDataPointLabel         matlab.ui.control.Label
-        Dim5Spinner_TimeAlignmentReference  matlab.ui.control.Spinner
-        Dim5Spinner_TimeAlignmentReferenceLabel  matlab.ui.control.Label
-        Dim4Spinner_TimeAlignmentReference  matlab.ui.control.Spinner
-        Dim4Spinner_TimeAlignmentReferenceLabel  matlab.ui.control.Label
-        AlignDataButton                 matlab.ui.control.Button
-        SelectTimeAlignmentDropDown     matlab.ui.control.DropDown
-        SelectTimeAlignmentLabel        matlab.ui.control.Label
         ChooseRegistrationTypeDropDown  matlab.ui.control.DropDown
         ChooseRegistrationTypeDropDownLabel  matlab.ui.control.Label
         SliceSlider_Registration        matlab.ui.control.Slider
@@ -481,6 +491,9 @@ classdef suMRak_exported < matlab.apps.AppBase
         PreRegistrationFixedImage % Property for storing before-registration fixed image data
         RegisteredMask % Property for storing mask of fixed image data used in registration
         RegistrationImage % Image graphics handle on UIAxes_Registration (kept across refreshes for CData updates)
+        TimeAlignLoadedMask % Brain mask loaded from file for time-series alignment, [] if none
+        TimeAlignLoadedMaskFile % File name of that mask
+        TimeAlignSavedMasks % Brain, hemisphere and ROI masks applied to the last aligned output, [] if unmasked
         
         % Parameter Maps tab
         DSCSettingsWindow % DSC Settings dialogue window
@@ -528,7 +541,7 @@ classdef suMRak_exported < matlab.apps.AppBase
     end
     
     properties (Constant)
-        Version = '1.1.0'  % Application version — bump on release
+        Version = '1.1.1'  % Application version — bump on release
 
         % Canonical column names for ExperimentPropertyTable.
         ExpTableVars = ["Experiment ID", "Image data", "TE1", "TR1", ...
@@ -690,6 +703,70 @@ classdef suMRak_exported < matlab.apps.AppBase
 
         function types = availableStageTypes()
             types = ["Translation","Euler3D","Similarity3D","Affine","BSpline"];
+        end
+
+                function s = sliceAlignSettings()
+        %SLICEALIGNSETTINGS Settings for per-slice time-series alignment.
+            s = struct( ...
+                'MetricErodeVoxels', 2, ...     % shifts are measured this far inside the brain edge
+                'MinMetricVoxels',   300, ...   % smaller slices take the mean shift of the others
+                'Iterations',        5, ...     % Gauss-Newton steps per slice and frame
+                'MaxShiftVoxels',    5);        % limit on the estimated shift
+        end
+
+        function tf = isMaskedSeries(series, mask, frames)
+        %ISMASKEDSERIES True when every voxel outside the mask is zero in the given frames.
+            outside = reshape(series(:, :, :, frames), [], numel(frames));
+            tf = ~any(outside(~mask(:), :), 'all');
+        end
+
+        function [aligned, shifts, registered] = alignSlicesToBaseline(series, brain, refFrames, method, cfg)
+        %   ALIGNSLICESTOBASELINE Shifts each slice of each frame onto the mean of the reference frames.
+        %   Shifts are measured inside brain, with an intensity scale for contrast. series must be unmasked;
+        %   reference frames are not moved. method is 'linear' or 'cubic'. shifts is nS-by-nT-by-2 (rows, columns).
+            series = double(series);
+            [nR, nC, nS, nT] = size(series);
+            baseline = mean(series(:, :, :, refFrames), 4);
+            moving = setdiff(1:nT, refFrames);
+            [X, Y] = meshgrid(1:nC, 1:nR);
+            shifts = zeros(nS, nT, 2);
+            registered = false(nS, 1);
+
+            for s = 1:nS
+                inner = imerode(brain(:, :, s), ones(2*cfg.MetricErodeVoxels + 1));
+                if nnz(inner) < cfg.MinMetricVoxels
+                    continue
+                end
+                b = baseline(:, :, s);
+                [gc, gr] = gradient(b);
+                solver = pinv([gr(inner), gc(inner), b(inner)]);
+                for t = moving
+                    f = series(:, :, s, t);
+                    sh = [0 0];
+                    for it = 1:cfg.Iterations
+                        g = interp2(X, Y, f, X + sh(2), Y + sh(1), 'cubic', 0);
+                        sol = solver * g(inner);
+                        sh = sh - sol(1:2)'/sol(3);
+                        sh = max(min(sh, cfg.MaxShiftVoxels), -cfg.MaxShiftVoxels);
+                    end
+                    shifts(s, t, :) = sh;
+                end
+                registered(s) = true;
+            end
+            if ~any(registered)
+                error('No slice has at least %d brain voxels inside the eroded mask.', cfg.MinMetricVoxels);
+            end
+
+            % Slices too small to register take the mean shift of the others
+            shifts(~registered, :, :) = repmat(mean(shifts(registered, :, :), 1), [nnz(~registered), 1, 1]);
+
+            aligned = series;
+            for s = 1:nS
+                for t = moving
+                    aligned(:, :, s, t) = interp2(X, Y, series(:, :, s, t), ...
+                        X + shifts(s, t, 2), Y + shifts(s, t, 1), method, 0);
+                end
+            end
         end
 
         function code = buildRegistrationScript()
@@ -1173,6 +1250,65 @@ classdef suMRak_exported < matlab.apps.AppBase
             end
         end
 
+        % Brain mask for time-series alignment: a loaded file first, else the one saved with the series.
+        function [brain, hemi, roi, source, savedMask] = timeAlignmentMask(app)
+            hemi = false(1);
+            roi = struct('Mask', false(1), 'ID', {{'None'}});
+            savedMask = [];
+            name = app.SelectTimeAlignmentDropDown.Value;
+            if ~isempty(app.SavedTable) && ismember(name, app.SavedTable.Properties.RowNames)
+                m = any(cell2mat(app.SavedTable.BrainMask(name)) ~= 0, [4 5]);
+                if any(m, 'all')
+                    savedMask = m;
+                end
+            end
+            if ~isempty(app.TimeAlignLoadedMask)
+                brain = app.TimeAlignLoadedMask;
+                source = app.TimeAlignLoadedMaskFile;
+            elseif ~isempty(savedMask)
+                brain = savedMask;
+                source = 'saved with this series';
+                hemi = cell2mat(app.SavedTable.HemiMask(name));
+                roi = cell2mat(app.SavedTable.ROI(name));
+            else
+                brain = [];
+                source = 'none';
+            end
+        end
+
+        % Unmasked scan behind a masked series, shaped like it; [] if missing or different.
+        function original = findUnmaskedOriginal(app, expName, series, mask, refFrames)
+            original = [];
+            try
+                p = LookupExperimentParams(app, expName);
+                data = cell2mat(app.ExperimentPropertyTable.("Image data")(p.OrigIndex));
+                if numel(data) ~= numel(series) || ~isequal(size(data, [1 2 3]), size(series, [1 2 3]))
+                    return
+                end
+                data = reshape(data, size(series));
+                a = mean(data(:, :, :, refFrames), 4);
+                b = mean(series(:, :, :, refFrames), 4);
+                r = corrcoef(a(mask), b(mask));
+                if r(1, 2) > 0.95
+                    original = data;
+                end
+            catch
+                original = [];
+            end
+        end
+
+        % Shows which brain mask the next alignment will use.
+        function refreshTimeAlignmentMaskLabel(app)
+            [brain, ~, ~, source] = timeAlignmentMask(app);
+            if isempty(brain)
+                txt = 'Brain mask: none';
+            else
+                txt = sprintf('Brain mask: %s (%d voxels)', source, nnz(brain));
+            end
+            app.BrainMaskLabel_TimeAlignment.Text = txt;
+            app.BrainMaskLabel_TimeAlignment.Tooltip = txt;
+        end
+
         % Parameter Maps UIAxes input image updating
         function RefreshImagePreMap(app)
             app.ExpDimsPreMap = size(app.PreMapImageData);
@@ -1552,7 +1688,13 @@ classdef suMRak_exported < matlab.apps.AppBase
                             saved_BrainMask = false(size(image_Data));
                             hemi_Mask = false(1);
                             roi.Mask = false(1);
-                            roi.ID = {'None'};                 
+                            roi.ID = {'None'};   
+                            % Masks applied to the aligned output
+                            if ~isempty(app.TimeAlignSavedMasks)
+                                saved_BrainMask = app.TimeAlignSavedMasks.Brain;
+                                hemi_Mask = app.TimeAlignSavedMasks.Hemi;
+                                roi = app.TimeAlignSavedMasks.ROI;
+                            end
                             try
                                 OrigIndex = app.SavedTable.OrigIndex(app.SelectTimeAlignmentDropDown.Value);
                                 TE = app.SavedTable.TE(app.SelectTimeAlignmentDropDown.Value);
@@ -2090,6 +2232,17 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
             app.Dim5Spinner_TimeAlignmentReference.Value = 1;
             app.AlignDataButton.Enable = 'off';
+            app.TimeAlignLoadedMask = [];
+            app.TimeAlignLoadedMaskFile = '';
+            app.TimeAlignSavedMasks = [];
+            app.LoadBrainMaskButton_TimeAlignment.Enable = 'off';
+            app.BrainMaskLabel_TimeAlignment.Text = 'Brain mask: none';
+            app.BrainMaskLabel_TimeAlignment.Tooltip = '';
+            app.MotionModelDropDown_TimeAlignment.Value = 'slice';
+            app.ReferenceDropDown_TimeAlignment.Value = 'mean';
+            app.ReferenceDropDown_TimeAlignment.Enable = 'on';
+            app.InterpolationDropDown_TimeAlignment.Value = 'cubic';
+            app.MaskOutputCheckBox_TimeAlignment.Value = 1;
             app.ChooseRegistrationTypeDropDown.Value = "Standard";
             app.OutputInterpolatorDropDown.Value = 'NearestNeighbor';
             app.Dim4Slider_TimeAlignmentControl.Enable = 'off';
@@ -5986,19 +6139,28 @@ classdef suMRak_exported < matlab.apps.AppBase
         % Value changed function: SelectTimeAlignmentDropDown
         function SelectTimeAlignmentDropDownValueChanged(app, event)
             
+            % A new selection drops a loaded mask and invalidates the shown result
+            app.TimeAlignLoadedMask = [];
+            app.TimeAlignLoadedMaskFile = '';
+            app.TimeAlignSavedMasks = [];
+            app.SaveRegisteredDataButton.Enable = 'off';
+
             if app.SelectTimeAlignmentDropDown.Value == "None"
                 app.Dim4Spinner_TimeAlignmentReference.Enable = 'off';
                 app.Dim4Spinner_TimeAlignmentReference.Value = 1;
                 app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
                 app.Dim5Spinner_TimeAlignmentReference.Value = 1;
                 app.AlignDataButton.Enable = 'off';
+                app.LoadBrainMaskButton_TimeAlignment.Enable = 'off';
+                refreshTimeAlignmentMaskLabel(app);
                 return
             end
+
             % Get image date
             try
                 working_data = cell2mat(app.SavedTable.Image(app.SelectTimeAlignmentDropDown.Value));
             catch
-                working_data = cell2mat(app.ExperimentPropertyTable.("Image data")(app.SelectTimeAlignmentDropDown.Value));     
+                working_data = cell2mat(app.ExperimentPropertyTable.("Image data")(app.SelectTimeAlignmentDropDown.Value));
             end
             data_dims = size(working_data);
             switch numel(data_dims)
@@ -6008,6 +6170,8 @@ classdef suMRak_exported < matlab.apps.AppBase
                     app.Dim4Spinner_TimeAlignmentReference.Limits = [1, dim4_size];
                     app.Dim4Spinner_TimeAlignmentReference.Value = 1;
                     app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
+                    app.ReferenceDropDown_TimeAlignment.Enable = 'on';
+                    app.LoadBrainMaskButton_TimeAlignment.Enable = 'on';
                     app.AlignDataButton.Enable = 'on';
                 case 5
                     dim4_size = data_dims(4);
@@ -6018,6 +6182,10 @@ classdef suMRak_exported < matlab.apps.AppBase
                     app.Dim5Spinner_TimeAlignmentReference.Enable = 'on';
                     app.Dim5Spinner_TimeAlignmentReference.Limits = [1, dim5_size];
                     app.Dim5Spinner_TimeAlignmentReference.Value = 1;
+                    % A mean of frames 1 to N has no clear order across two frame dimensions
+                    app.ReferenceDropDown_TimeAlignment.Value = 'single';
+                    app.ReferenceDropDown_TimeAlignment.Enable = 'off';
+                    app.LoadBrainMaskButton_TimeAlignment.Enable = 'on';
                     app.AlignDataButton.Enable = 'on';
                 otherwise
                     % Disable alignment
@@ -6026,16 +6194,21 @@ classdef suMRak_exported < matlab.apps.AppBase
                     app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
                     app.Dim5Spinner_TimeAlignmentReference.Value = 1;
                     app.AlignDataButton.Enable = 'off';
+                    app.LoadBrainMaskButton_TimeAlignment.Enable = 'off';
                     uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, 'Time alignment not possible, data must have 4 or 5 dimensions.', 'Dimension error')
-
             end
+
+            refreshTimeAlignmentMaskLabel(app);
+
         end
 
         % Button pushed function: AlignDataButton
         function AlignDataButtonPushed(app, event)
+            
+            fig = app.suMRakSimpleUtilityMRiAnalysisKitUIFigure;
 
             % Draw progress bar
-            progress = uiprogressdlg(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, 'Title', 'Please wait', ...
+            progress = uiprogressdlg(fig, 'Title', 'Please wait', ...
                 'Indeterminate', 'on', 'Message', 'Aligning data');
             cleanupDlg = suMRak.guardDialog(progress);  %#ok<NASGU>
             drawnow
@@ -6049,8 +6222,7 @@ classdef suMRak_exported < matlab.apps.AppBase
             end
             data_dims = size(original_data);
             if ~ismember(numel(data_dims), [4 5])
-                uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, ...
-                    'Time-series alignment needs 4D (x, y, slice, time) or 5D data.', ...
+                uialert(fig, 'Time-series alignment needs 4D (x, y, slice, time) or 5D data.', ...
                     'Unsupported data');
                 return
             end
@@ -6058,9 +6230,7 @@ classdef suMRak_exported < matlab.apps.AppBase
             % Set before data
             app.PreRegistrationFixedImage = original_data;
 
-            % Flatten dims 4 (and 5) into one frame axis. The reference frame is
-            % the single (dim4, dim5) position chosen in the spinners; every
-            % other frame is registered onto it.
+            % Flatten dims 4 (and 5) into one frame axis
             frameDims = data_dims(4:end);
             nFrames   = prod(frameDims);
             if isscalar(frameDims)
@@ -6071,57 +6241,132 @@ classdef suMRak_exported < matlab.apps.AppBase
             end
             series = reshape(original_data, data_dims(1), data_dims(2), data_dims(3), nFrames);
 
-            % Physical voxel spacing (x, y, slice thickness + gap), shared by all frames
-            p = LookupExperimentParams(app, expName);
-            spacing_py = py.list(num2cell(suMRak.voxelSpacing(p)));
-
-            % Stage pipeline: the Time-Series preset (single in-plane Euler3D stage)
-            if isempty(app.StageSettings)
-                app.StageSettings = suMRak.defaultStageOfType("Euler3D");
+            % Reference frames are averaged into the reference and are not moved
+            useMean = isscalar(frameDims) && strcmp(app.ReferenceDropDown_TimeAlignment.Value, 'mean');
+            if useMean
+                if refIdx < 5
+                    uialert(fig, ['Set Reference Data Point to the last baseline frame (5 or later), ' ...
+                        'or choose a single reference frame.'], 'Reference frame', 'Icon', 'warning');
+                    return
+                end
+                refFrames = 1:refIdx;
+            else
+                refFrames = refIdx;
             end
-            stages_py = suMRak.stagesToPy(app.StageSettings);
 
-            regCode = strjoin(suMRak.buildRegistrationScript(), newline);
-            series_script = [ ...
-                "import numpy as np", ...
-                "reg = compile(str(regCode), '<suMRak registration>', 'exec')", ...
-                "ref = int(refIdx)", ...
-                "fixRef = np.array(seriesIm[..., ref])", ...
-                "frames = []", ...
-                "stage_warnings_all = []", ...
-                "for k in range(seriesIm.shape[-1]):", ...
-                "    if k == ref:", ...
-                "        frames.append(np.asarray(fixRef, dtype=np.float32))", ...
-                "        continue", ...
-                "    ns = {'fixIm': fixRef, 'movIm': np.array(seriesIm[..., k]),", ...
-                "          'fixSpacing': spacing, 'movSpacing': spacing,", ...
-                "          'outInterp': 'Linear', 'stagesList': stagesList}", ...
-                "    exec(reg, ns)", ...
-                "    frames.append(np.asarray(ns['resultArray'], dtype=np.float32))", ...
-                "    stage_warnings_all.extend('Frame %d: %s' % (k + 1, w) for w in ns['stage_warnings'])", ...
-                "resultArray = np.ascontiguousarray(np.stack(frames, axis=-1))" ...
-                ];
-
-            try
-                [resultImage_py, warns_py] = pyrun(series_script, ["resultArray", "stage_warnings_all"], ...
-                    regCode    = regCode, ...
-                    seriesIm   = py.numpy.array(series), ...
-                    refIdx     = int32(refIdx - 1), ...
-                    spacing    = spacing_py, ...
-                    stagesList = stages_py);
-            catch ME
-                handleRegistrationError(app, ME);
+            % Brain mask: loaded from file, or saved with the selected series
+            [brain, hemi, roi, ~, savedMask] = timeAlignmentMask(app);
+            perSlice = strcmp(app.MotionModelDropDown_TimeAlignment.Value, 'slice');
+            if perSlice && isempty(brain)
+                uialert(fig, ['Per-slice translation measures shifts inside the brain. Load a brain mask, ' ...
+                    'select a segmented series, or choose Rigid 3D.'], 'Brain mask needed', 'Icon', 'warning');
                 return
             end
 
+            % Shifts act on unmasked data, so voxels crossing the mask edge keep real signal
+            source = series;
+            if ~isempty(savedMask) && suMRak.isMaskedSeries(series, savedMask, refFrames)
+                source = findUnmaskedOriginal(app, expName, series, savedMask, refFrames);
+            end
+            if isempty(source) || (~isempty(brain) && suMRak.isMaskedSeries(source, brain, refFrames))
+                uialert(fig, ['This series is masked and its unmasked scan was not found or does not match it. ' ...
+                    'Load the unmasked scan and align that, or select it here.'], ...
+                    'Unmasked scan needed', 'Icon', 'warning');
+                return
+            end
+
+            interpolation = app.InterpolationDropDown_TimeAlignment.Value;
+            alignSummary = '';
+            stageNotices = {};
+            if perSlice
+                try
+                    [aligned, shifts, registered] = suMRak.alignSlicesToBaseline( ...
+                        source, brain, refFrames, interpolation, suMRak.sliceAlignSettings());
+                catch ME
+                    uialert(fig, ['Per-slice alignment failed: ' ME.message], 'Alignment error', 'Icon', 'error');
+                    return
+                end
+
+                nSlices = data_dims(3);
+                total = sqrt(sum(shifts.^2, 3));
+                [largest, where] = max(total(:));
+                [~, largestFrame] = ind2sub(size(total), where);
+                alignSummary = sprintf('Largest shift %.1f voxels at frame %d.\n%d slices used the mean shift of the others.\n', ...
+                    largest, largestFrame, nnz(~registered));
+                lateFrames = setdiff(ceil(0.7*nFrames):nFrames, refFrames);
+                if ~isempty(lateFrames)
+                    late = reshape(mean(shifts(:, lateFrames, :), 2), nSlices, 2);
+                    alignSummary = [alignSummary, sprintf('Late shift by slice (last 30%% of frames), rows and columns:\n'), ...
+                        sprintf('%d: %+.2f, %+.2f\n', [(1:nSlices)', late]')];
+                end
+            else
+                % Physical voxel spacing (x, y, slice thickness + gap), shared by all frames
+                p = LookupExperimentParams(app, expName);
+                spacing_py = py.list(num2cell(suMRak.voxelSpacing(p)));
+
+                % Stage pipeline: the Time-Series preset (single in-plane Euler3D stage)
+                if isempty(app.StageSettings)
+                    app.StageSettings = suMRak.defaultStageOfType("Euler3D");
+                end
+                stages_py = suMRak.stagesToPy(app.StageSettings);
+                outInterp = "Linear";
+                if strcmp(interpolation, 'cubic')
+                    outInterp = "BSpline";
+                end
+
+                regCode = strjoin(suMRak.buildRegistrationScript(), newline);
+                series_script = [ ...
+                    "import numpy as np", ...
+                    "reg = compile(str(regCode), '<suMRak registration>', 'exec')", ...
+                    "ref = int(refIdx)", ...
+                    "keep = list(range(ref + 1)) if bool(useMean) else [ref]", ...
+                    "fixRef = np.array(seriesIm[..., keep]).mean(axis=-1)", ...
+                    "frames = []", ...
+                    "stage_warnings_all = []", ...
+                    "for k in range(seriesIm.shape[-1]):", ...
+                    "    if k in keep:", ...
+                    "        frames.append(np.asarray(seriesIm[..., k], dtype=np.float32))", ...
+                    "        continue", ...
+                    "    ns = {'fixIm': fixRef, 'movIm': np.array(seriesIm[..., k]),", ...
+                    "          'fixSpacing': spacing, 'movSpacing': spacing,", ...
+                    "          'outInterp': str(outInterp), 'stagesList': stagesList}", ...
+                    "    exec(reg, ns)", ...
+                    "    frames.append(np.asarray(ns['resultArray'], dtype=np.float32))", ...
+                    "    stage_warnings_all.extend('Frame %d: %s' % (k + 1, w) for w in ns['stage_warnings'])", ...
+                    "resultArray = np.ascontiguousarray(np.stack(frames, axis=-1))" ...
+                    ];
+
+                try
+                    [resultImage_py, warns_py] = pyrun(series_script, ["resultArray", "stage_warnings_all"], ...
+                        regCode    = regCode, ...
+                        seriesIm   = py.numpy.array(source), ...
+                        refIdx     = int32(refIdx - 1), ...
+                        useMean    = useMean, ...
+                        outInterp  = outInterp, ...
+                        spacing    = spacing_py, ...
+                        stagesList = stages_py);
+                catch ME
+                    handleRegistrationError(app, ME);
+                    return
+                end
+                aligned = double(resultImage_py);
+                stageNotices = cellfun(@char, cell(warns_py), 'UniformOutput', false);
+            end
+
+            % Mask the output and keep the masks for SaveData
+            if app.MaskOutputCheckBox_TimeAlignment.Value && ~isempty(brain)
+                aligned = aligned .* brain;
+                app.TimeAlignSavedMasks = struct('Brain', brain, 'Hemi', hemi, 'ROI', roi);
+            else
+                app.TimeAlignSavedMasks = [];
+            end
+
             % Back to the original 4D/5D layout
-            working_data = reshape(double(resultImage_py), data_dims);
+            working_data = reshape(aligned, data_dims);
 
             % Surface non-fatal stage notices (e.g. a BSpline stage dropped for folding)
-            stageNotices = cellfun(@char, cell(warns_py), 'UniformOutput', false);
             if ~isempty(stageNotices)
-                uialert(app.suMRakSimpleUtilityMRiAnalysisKitUIFigure, ...
-                    strjoin(string(stageNotices), newline), ...
+                uialert(fig, strjoin(string(stageNotices), newline), ...
                     'Alignment notice', 'Icon', 'warning');
             end
 
@@ -6176,10 +6421,15 @@ classdef suMRak_exported < matlab.apps.AppBase
 
             RefreshImageRegistration(app);
 
+            if ~isempty(alignSummary)
+                uialert(fig, alignSummary, 'Per-slice alignment', 'Icon', 'info');
+            end
+
             app.SaveRegisteredDataButton.Enable = 'on';
             if isstring(app.ExportFolderPath)
                 app.ExportDataButton_Registration.Enable = 'on';
             end
+
         end
 
         % Value changing function: SliceSlider_Registration
@@ -6582,12 +6832,12 @@ classdef suMRak_exported < matlab.apps.AppBase
         % Button pushed function: CalculateDSCmapsButton
         function CalculateDSCmapsButtonPushed(app, event)
             
-            % DSC_ABS_UNITS_v1 (2026-10-10): DSC maps in absolute units
+            % DSC maps in absolute units
             %   CBF [ml/100 g/min] = 6000 * (Kh/Rho) * max R(t)       (R in 1/s, TR in s)
             %   CBV [ml/100 g]     = 100  * (Kh/Rho) * int C_t / int C_AIF
             %   MTT [s]            = 60 * CBV / CBF                   (central volume theorem)
             %   Kh = (1 - Hct_large)/(1 - Hct_small) and Rho (g/ml) come from
-            %   DSC Advanced Settings (defaults in DSC_mri_getOptions.m).
+            % DSC Advanced Settings (defaults in DSC_mri_getOptions.m).
             % Requires the patched toolbox file DSC_mri_oSVD.m (OSVD_TR_FIX_v1);
             % without it oSVD CBF comes out multiplied by TR.
             % MTT uses the uncorrected CBV (intact BBB). Set the flag below to
@@ -6602,7 +6852,7 @@ classdef suMRak_exported < matlab.apps.AppBase
             drawnow
 
             % display = 2 makes the toolbox show the selected AIF voxels and the AIF fit
-            app.DSCOptions.display = 2;
+            app.DSCOptions.display = 0;
             app.DSCOptions.aif.nSlice = app.AIFExtractionSliceSpinner.Value;
             if app.SVDButton.Value == 1
                 app.DSCOptions.deconv.method = {'SVD'};
@@ -7637,6 +7887,43 @@ classdef suMRak_exported < matlab.apps.AppBase
 
             refreshReferenceFixedView(app);
         end
+
+        % Button pushed function: LoadBrainMaskButton_TimeAlignment
+        function LoadBrainMaskButton_TimeAlignmentPushed(app, event)
+            
+            fig = app.suMRakSimpleUtilityMRiAnalysisKitUIFigure;
+            [file, folder] = uigetfile('*.nii', 'Select brain mask');
+            figure(fig)
+            if isequal(file, 0)
+                return
+            end
+
+            name = app.SelectTimeAlignmentDropDown.Value;
+            try
+                data = cell2mat(app.SavedTable.Image(name));
+            catch
+                data = cell2mat(app.ExperimentPropertyTable.("Image data")(name));
+            end
+            try
+                mask = pagetranspose(niftiread(fullfile(folder, file))) ~= 0;
+            catch ME
+                uialert(fig, ['Could not read the mask: ' ME.message], 'Brain mask', 'Icon', 'error');
+                return
+            end
+
+            % An exported segmented series also works: voxels non-zero in any frame are brain
+            mask = any(mask, [4 5]);
+            if ~isequal(size(mask, [1 2 3]), size(data, [1 2 3]))
+                uialert(fig, sprintf('The mask is %s in x, y and slices, but the selected data is %s.', ...
+                    mat2str(size(mask, [1 2 3])), mat2str(size(data, [1 2 3]))), 'Brain mask', 'Icon', 'error');
+                return
+            end
+
+            app.TimeAlignLoadedMask = mask;
+            app.TimeAlignLoadedMaskFile = file;
+            refreshTimeAlignmentMaskLabel(app);
+
+        end
     end
 
     % Component initialization
@@ -8538,120 +8825,6 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.ChooseRegistrationTypeDropDown.Position = [981 614 222 22];
             app.ChooseRegistrationTypeDropDown.Value = 'Standard';
 
-            % Create TimeSeriesAlignmentPanel
-            app.TimeSeriesAlignmentPanel = uipanel(app.RegistrationTab);
-            app.TimeSeriesAlignmentPanel.BorderType = 'none';
-            app.TimeSeriesAlignmentPanel.TitlePosition = 'centertop';
-            app.TimeSeriesAlignmentPanel.Visible = 'off';
-            app.TimeSeriesAlignmentPanel.Position = [917 94 349 500];
-
-            % Create SelectTimeAlignmentLabel
-            app.SelectTimeAlignmentLabel = uilabel(app.TimeSeriesAlignmentPanel);
-            app.SelectTimeAlignmentLabel.HorizontalAlignment = 'center';
-            app.SelectTimeAlignmentLabel.Position = [85 475 181 22];
-            app.SelectTimeAlignmentLabel.Text = 'Select Image Data For Alignment';
-
-            % Create SelectTimeAlignmentDropDown
-            app.SelectTimeAlignmentDropDown = uidropdown(app.TimeSeriesAlignmentPanel);
-            app.SelectTimeAlignmentDropDown.Items = {'None'};
-            app.SelectTimeAlignmentDropDown.ValueChangedFcn = createCallbackFcn(app, @SelectTimeAlignmentDropDownValueChanged, true);
-            app.SelectTimeAlignmentDropDown.Tooltip = {''};
-            app.SelectTimeAlignmentDropDown.Placeholder = 'None';
-            app.SelectTimeAlignmentDropDown.Position = [44 444 264 21];
-            app.SelectTimeAlignmentDropDown.Value = 'None';
-
-            % Create AlignDataButton
-            app.AlignDataButton = uibutton(app.TimeSeriesAlignmentPanel, 'push');
-            app.AlignDataButton.ButtonPushedFcn = createCallbackFcn(app, @AlignDataButtonPushed, true);
-            app.AlignDataButton.Enable = 'off';
-            app.AlignDataButton.Position = [126 279 100 23];
-            app.AlignDataButton.Text = 'Align Data';
-
-            % Create Dim4Spinner_TimeAlignmentReferenceLabel
-            app.Dim4Spinner_TimeAlignmentReferenceLabel = uilabel(app.TimeSeriesAlignmentPanel);
-            app.Dim4Spinner_TimeAlignmentReferenceLabel.HorizontalAlignment = 'right';
-            app.Dim4Spinner_TimeAlignmentReferenceLabel.Position = [121 361 47 22];
-            app.Dim4Spinner_TimeAlignmentReferenceLabel.Text = 'Dim - 4 ';
-
-            % Create Dim4Spinner_TimeAlignmentReference
-            app.Dim4Spinner_TimeAlignmentReference = uispinner(app.TimeSeriesAlignmentPanel);
-            app.Dim4Spinner_TimeAlignmentReference.Enable = 'off';
-            app.Dim4Spinner_TimeAlignmentReference.Position = [179 361 51 22];
-            app.Dim4Spinner_TimeAlignmentReference.Value = 1;
-
-            % Create Dim5Spinner_TimeAlignmentReferenceLabel
-            app.Dim5Spinner_TimeAlignmentReferenceLabel = uilabel(app.TimeSeriesAlignmentPanel);
-            app.Dim5Spinner_TimeAlignmentReferenceLabel.HorizontalAlignment = 'right';
-            app.Dim5Spinner_TimeAlignmentReferenceLabel.Position = [122 323 44 22];
-            app.Dim5Spinner_TimeAlignmentReferenceLabel.Text = 'Dim - 5';
-
-            % Create Dim5Spinner_TimeAlignmentReference
-            app.Dim5Spinner_TimeAlignmentReference = uispinner(app.TimeSeriesAlignmentPanel);
-            app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
-            app.Dim5Spinner_TimeAlignmentReference.Position = [178 323 51 22];
-            app.Dim5Spinner_TimeAlignmentReference.Value = 1;
-
-            % Create ReferenceDataPointLabel
-            app.ReferenceDataPointLabel = uilabel(app.TimeSeriesAlignmentPanel);
-            app.ReferenceDataPointLabel.HorizontalAlignment = 'center';
-            app.ReferenceDataPointLabel.Position = [111 395 129 29];
-            app.ReferenceDataPointLabel.Text = 'Reference Data Point';
-
-            % Create AdditionalDimensionControlsPanel
-            app.AdditionalDimensionControlsPanel = uipanel(app.TimeSeriesAlignmentPanel);
-            app.AdditionalDimensionControlsPanel.BorderType = 'none';
-            app.AdditionalDimensionControlsPanel.TitlePosition = 'centertop';
-            app.AdditionalDimensionControlsPanel.Title = 'Additional Dimension Controls';
-            app.AdditionalDimensionControlsPanel.Position = [33 130 286 118];
-
-            % Create Dim4Spinner_TimeAlignmentControl
-            app.Dim4Spinner_TimeAlignmentControl = uispinner(app.AdditionalDimensionControlsPanel);
-            app.Dim4Spinner_TimeAlignmentControl.ValueChangedFcn = createCallbackFcn(app, @Dim4Spinner_TimeAlignmentControlValueChanged, true);
-            app.Dim4Spinner_TimeAlignmentControl.Enable = 'off';
-            app.Dim4Spinner_TimeAlignmentControl.Position = [219 58 51 22];
-            app.Dim4Spinner_TimeAlignmentControl.Value = 1;
-
-            % Create Dim4SliderLabel_TimeAlignmentControl
-            app.Dim4SliderLabel_TimeAlignmentControl = uilabel(app.AdditionalDimensionControlsPanel);
-            app.Dim4SliderLabel_TimeAlignmentControl.HorizontalAlignment = 'right';
-            app.Dim4SliderLabel_TimeAlignmentControl.Position = [17 59 44 22];
-            app.Dim4SliderLabel_TimeAlignmentControl.Text = 'Dim - 4';
-
-            % Create Dim4Slider_TimeAlignmentControl
-            app.Dim4Slider_TimeAlignmentControl = uislider(app.AdditionalDimensionControlsPanel);
-            app.Dim4Slider_TimeAlignmentControl.Limits = [1 100];
-            app.Dim4Slider_TimeAlignmentControl.MajorTicks = [];
-            app.Dim4Slider_TimeAlignmentControl.MajorTickLabels = {};
-            app.Dim4Slider_TimeAlignmentControl.ValueChangingFcn = createCallbackFcn(app, @Dim4Slider_TimeAlignmentControlValueChanging, true);
-            app.Dim4Slider_TimeAlignmentControl.MinorTicks = [];
-            app.Dim4Slider_TimeAlignmentControl.Enable = 'off';
-            app.Dim4Slider_TimeAlignmentControl.Position = [81 67 124 3];
-            app.Dim4Slider_TimeAlignmentControl.Value = 1;
-
-            % Create Dim5Spinner_TimeAlignmentControl
-            app.Dim5Spinner_TimeAlignmentControl = uispinner(app.AdditionalDimensionControlsPanel);
-            app.Dim5Spinner_TimeAlignmentControl.ValueChangedFcn = createCallbackFcn(app, @Dim5Spinner_TimeAlignmentControlValueChanged, true);
-            app.Dim5Spinner_TimeAlignmentControl.Enable = 'off';
-            app.Dim5Spinner_TimeAlignmentControl.Position = [219 16 51 22];
-            app.Dim5Spinner_TimeAlignmentControl.Value = 1;
-
-            % Create Dim5SliderLabel_TimeAlignmentControl
-            app.Dim5SliderLabel_TimeAlignmentControl = uilabel(app.AdditionalDimensionControlsPanel);
-            app.Dim5SliderLabel_TimeAlignmentControl.HorizontalAlignment = 'right';
-            app.Dim5SliderLabel_TimeAlignmentControl.Position = [17 17 44 22];
-            app.Dim5SliderLabel_TimeAlignmentControl.Text = 'Dim - 5';
-
-            % Create Dim5Slider_TimeAlignmentControl
-            app.Dim5Slider_TimeAlignmentControl = uislider(app.AdditionalDimensionControlsPanel);
-            app.Dim5Slider_TimeAlignmentControl.Limits = [1 100];
-            app.Dim5Slider_TimeAlignmentControl.MajorTicks = [];
-            app.Dim5Slider_TimeAlignmentControl.MajorTickLabels = {};
-            app.Dim5Slider_TimeAlignmentControl.ValueChangingFcn = createCallbackFcn(app, @Dim5Slider_TimeAlignmentControlValueChanging, true);
-            app.Dim5Slider_TimeAlignmentControl.MinorTicks = [];
-            app.Dim5Slider_TimeAlignmentControl.Enable = 'off';
-            app.Dim5Slider_TimeAlignmentControl.Position = [81 25 124 3];
-            app.Dim5Slider_TimeAlignmentControl.Value = 1;
-
             % Create StandardAtlasRegistrationPanel
             app.StandardAtlasRegistrationPanel = uipanel(app.RegistrationTab);
             app.StandardAtlasRegistrationPanel.BorderType = 'none';
@@ -8797,6 +8970,184 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.ReferenceFixedViewDropDown.Enable = 'off';
             app.ReferenceFixedViewDropDown.Position = [730 31 170 22];
             app.ReferenceFixedViewDropDown.Value = 'sidebyside';
+
+            % Create TimeSeriesAlignmentPanel
+            app.TimeSeriesAlignmentPanel = uipanel(app.RegistrationTab);
+            app.TimeSeriesAlignmentPanel.BorderType = 'none';
+            app.TimeSeriesAlignmentPanel.TitlePosition = 'centertop';
+            app.TimeSeriesAlignmentPanel.Visible = 'off';
+            app.TimeSeriesAlignmentPanel.Position = [917 79 349 515];
+
+            % Create SelectTimeAlignmentLabel
+            app.SelectTimeAlignmentLabel = uilabel(app.TimeSeriesAlignmentPanel);
+            app.SelectTimeAlignmentLabel.HorizontalAlignment = 'center';
+            app.SelectTimeAlignmentLabel.Position = [85 490 181 22];
+            app.SelectTimeAlignmentLabel.Text = 'Select Image Data For Alignment';
+
+            % Create SelectTimeAlignmentDropDown
+            app.SelectTimeAlignmentDropDown = uidropdown(app.TimeSeriesAlignmentPanel);
+            app.SelectTimeAlignmentDropDown.Items = {'None'};
+            app.SelectTimeAlignmentDropDown.ValueChangedFcn = createCallbackFcn(app, @SelectTimeAlignmentDropDownValueChanged, true);
+            app.SelectTimeAlignmentDropDown.Tooltip = {''};
+            app.SelectTimeAlignmentDropDown.Placeholder = 'None';
+            app.SelectTimeAlignmentDropDown.Position = [44 463 264 22];
+            app.SelectTimeAlignmentDropDown.Value = 'None';
+
+            % Create AlignDataButton
+            app.AlignDataButton = uibutton(app.TimeSeriesAlignmentPanel, 'push');
+            app.AlignDataButton.ButtonPushedFcn = createCallbackFcn(app, @AlignDataButtonPushed, true);
+            app.AlignDataButton.Enable = 'off';
+            app.AlignDataButton.Position = [127 180 100 23];
+            app.AlignDataButton.Text = 'Align Data';
+
+            % Create Dim4Spinner_TimeAlignmentReferenceLabel
+            app.Dim4Spinner_TimeAlignmentReferenceLabel = uilabel(app.TimeSeriesAlignmentPanel);
+            app.Dim4Spinner_TimeAlignmentReferenceLabel.HorizontalAlignment = 'right';
+            app.Dim4Spinner_TimeAlignmentReferenceLabel.Position = [60 405 47 22];
+            app.Dim4Spinner_TimeAlignmentReferenceLabel.Text = 'Dim - 4 ';
+
+            % Create Dim4Spinner_TimeAlignmentReference
+            app.Dim4Spinner_TimeAlignmentReference = uispinner(app.TimeSeriesAlignmentPanel);
+            app.Dim4Spinner_TimeAlignmentReference.Enable = 'off';
+            app.Dim4Spinner_TimeAlignmentReference.Position = [110 405 51 22];
+            app.Dim4Spinner_TimeAlignmentReference.Value = 1;
+
+            % Create Dim5Spinner_TimeAlignmentReferenceLabel
+            app.Dim5Spinner_TimeAlignmentReferenceLabel = uilabel(app.TimeSeriesAlignmentPanel);
+            app.Dim5Spinner_TimeAlignmentReferenceLabel.HorizontalAlignment = 'right';
+            app.Dim5Spinner_TimeAlignmentReferenceLabel.Position = [190 405 44 22];
+            app.Dim5Spinner_TimeAlignmentReferenceLabel.Text = 'Dim - 5';
+
+            % Create Dim5Spinner_TimeAlignmentReference
+            app.Dim5Spinner_TimeAlignmentReference = uispinner(app.TimeSeriesAlignmentPanel);
+            app.Dim5Spinner_TimeAlignmentReference.Enable = 'off';
+            app.Dim5Spinner_TimeAlignmentReference.Position = [240 405 51 22];
+            app.Dim5Spinner_TimeAlignmentReference.Value = 1;
+
+            % Create ReferenceDataPointNLabel
+            app.ReferenceDataPointNLabel = uilabel(app.TimeSeriesAlignmentPanel);
+            app.ReferenceDataPointNLabel.HorizontalAlignment = 'center';
+            app.ReferenceDataPointNLabel.Position = [106 431 140 22];
+            app.ReferenceDataPointNLabel.Text = 'Reference Data Point (N)';
+
+            % Create AdditionalDimensionControlsPanel
+            app.AdditionalDimensionControlsPanel = uipanel(app.TimeSeriesAlignmentPanel);
+            app.AdditionalDimensionControlsPanel.BorderType = 'none';
+            app.AdditionalDimensionControlsPanel.TitlePosition = 'centertop';
+            app.AdditionalDimensionControlsPanel.Title = 'Additional Dimension Controls';
+            app.AdditionalDimensionControlsPanel.Position = [33 25 286 118];
+
+            % Create Dim4Spinner_TimeAlignmentControl
+            app.Dim4Spinner_TimeAlignmentControl = uispinner(app.AdditionalDimensionControlsPanel);
+            app.Dim4Spinner_TimeAlignmentControl.ValueChangedFcn = createCallbackFcn(app, @Dim4Spinner_TimeAlignmentControlValueChanged, true);
+            app.Dim4Spinner_TimeAlignmentControl.Enable = 'off';
+            app.Dim4Spinner_TimeAlignmentControl.Position = [219 58 51 22];
+            app.Dim4Spinner_TimeAlignmentControl.Value = 1;
+
+            % Create Dim4SliderLabel_TimeAlignmentControl
+            app.Dim4SliderLabel_TimeAlignmentControl = uilabel(app.AdditionalDimensionControlsPanel);
+            app.Dim4SliderLabel_TimeAlignmentControl.HorizontalAlignment = 'right';
+            app.Dim4SliderLabel_TimeAlignmentControl.Position = [17 59 44 22];
+            app.Dim4SliderLabel_TimeAlignmentControl.Text = 'Dim - 4';
+
+            % Create Dim4Slider_TimeAlignmentControl
+            app.Dim4Slider_TimeAlignmentControl = uislider(app.AdditionalDimensionControlsPanel);
+            app.Dim4Slider_TimeAlignmentControl.Limits = [1 100];
+            app.Dim4Slider_TimeAlignmentControl.MajorTicks = [];
+            app.Dim4Slider_TimeAlignmentControl.MajorTickLabels = {};
+            app.Dim4Slider_TimeAlignmentControl.ValueChangingFcn = createCallbackFcn(app, @Dim4Slider_TimeAlignmentControlValueChanging, true);
+            app.Dim4Slider_TimeAlignmentControl.MinorTicks = [];
+            app.Dim4Slider_TimeAlignmentControl.Enable = 'off';
+            app.Dim4Slider_TimeAlignmentControl.Position = [81 67 124 3];
+            app.Dim4Slider_TimeAlignmentControl.Value = 1;
+
+            % Create Dim5Spinner_TimeAlignmentControl
+            app.Dim5Spinner_TimeAlignmentControl = uispinner(app.AdditionalDimensionControlsPanel);
+            app.Dim5Spinner_TimeAlignmentControl.ValueChangedFcn = createCallbackFcn(app, @Dim5Spinner_TimeAlignmentControlValueChanged, true);
+            app.Dim5Spinner_TimeAlignmentControl.Enable = 'off';
+            app.Dim5Spinner_TimeAlignmentControl.Position = [219 16 51 22];
+            app.Dim5Spinner_TimeAlignmentControl.Value = 1;
+
+            % Create Dim5SliderLabel_TimeAlignmentControl
+            app.Dim5SliderLabel_TimeAlignmentControl = uilabel(app.AdditionalDimensionControlsPanel);
+            app.Dim5SliderLabel_TimeAlignmentControl.HorizontalAlignment = 'right';
+            app.Dim5SliderLabel_TimeAlignmentControl.Position = [17 17 44 22];
+            app.Dim5SliderLabel_TimeAlignmentControl.Text = 'Dim - 5';
+
+            % Create Dim5Slider_TimeAlignmentControl
+            app.Dim5Slider_TimeAlignmentControl = uislider(app.AdditionalDimensionControlsPanel);
+            app.Dim5Slider_TimeAlignmentControl.Limits = [1 100];
+            app.Dim5Slider_TimeAlignmentControl.MajorTicks = [];
+            app.Dim5Slider_TimeAlignmentControl.MajorTickLabels = {};
+            app.Dim5Slider_TimeAlignmentControl.ValueChangingFcn = createCallbackFcn(app, @Dim5Slider_TimeAlignmentControlValueChanging, true);
+            app.Dim5Slider_TimeAlignmentControl.MinorTicks = [];
+            app.Dim5Slider_TimeAlignmentControl.Enable = 'off';
+            app.Dim5Slider_TimeAlignmentControl.Position = [81 25 124 3];
+            app.Dim5Slider_TimeAlignmentControl.Value = 1;
+
+            % Create AlignmentOptionsPanel
+            app.AlignmentOptionsPanel = uipanel(app.TimeSeriesAlignmentPanel);
+            app.AlignmentOptionsPanel.BorderType = 'none';
+            app.AlignmentOptionsPanel.TitlePosition = 'centertop';
+            app.AlignmentOptionsPanel.Title = 'Alignment Options';
+            app.AlignmentOptionsPanel.Position = [33 206 286 186];
+
+            % Create MotionModelLabel
+            app.MotionModelLabel = uilabel(app.AlignmentOptionsPanel);
+            app.MotionModelLabel.HorizontalAlignment = 'right';
+            app.MotionModelLabel.Position = [13 137 77 22];
+            app.MotionModelLabel.Text = 'Motion Model';
+
+            % Create MotionModelDropDown_TimeAlignment
+            app.MotionModelDropDown_TimeAlignment = uidropdown(app.AlignmentOptionsPanel);
+            app.MotionModelDropDown_TimeAlignment.Items = {'Per-slice translation', 'Rigid 3D'};
+            app.MotionModelDropDown_TimeAlignment.ItemsData = {'slice', 'rigid'};
+            app.MotionModelDropDown_TimeAlignment.Position = [105 134 170 22];
+            app.MotionModelDropDown_TimeAlignment.Value = 'slice';
+
+            % Create ReferenceLabel
+            app.ReferenceLabel = uilabel(app.AlignmentOptionsPanel);
+            app.ReferenceLabel.HorizontalAlignment = 'right';
+            app.ReferenceLabel.Position = [13 104 60 22];
+            app.ReferenceLabel.Text = 'Reference';
+
+            % Create ReferenceDropDown_TimeAlignment
+            app.ReferenceDropDown_TimeAlignment = uidropdown(app.AlignmentOptionsPanel);
+            app.ReferenceDropDown_TimeAlignment.Items = {'Mean of frames 1 to N', 'Frame N only'};
+            app.ReferenceDropDown_TimeAlignment.ItemsData = {'mean', 'single'};
+            app.ReferenceDropDown_TimeAlignment.Position = [105 104 170 22];
+            app.ReferenceDropDown_TimeAlignment.Value = 'mean';
+
+            % Create InterpolationLabel
+            app.InterpolationLabel = uilabel(app.AlignmentOptionsPanel);
+            app.InterpolationLabel.HorizontalAlignment = 'right';
+            app.InterpolationLabel.Position = [13 73 71 22];
+            app.InterpolationLabel.Text = 'Interpolation';
+
+            % Create InterpolationDropDown_TimeAlignment
+            app.InterpolationDropDown_TimeAlignment = uidropdown(app.AlignmentOptionsPanel);
+            app.InterpolationDropDown_TimeAlignment.Items = {'Cubic', 'Linear'};
+            app.InterpolationDropDown_TimeAlignment.ItemsData = {'cubic', 'linear'};
+            app.InterpolationDropDown_TimeAlignment.Position = [105 74 170 22];
+            app.InterpolationDropDown_TimeAlignment.Value = 'cubic';
+
+            % Create BrainMaskLabel_TimeAlignment
+            app.BrainMaskLabel_TimeAlignment = uilabel(app.AlignmentOptionsPanel);
+            app.BrainMaskLabel_TimeAlignment.Position = [18 44 257 22];
+            app.BrainMaskLabel_TimeAlignment.Text = 'Brain mask: none';
+
+            % Create LoadBrainMaskButton_TimeAlignment
+            app.LoadBrainMaskButton_TimeAlignment = uibutton(app.AlignmentOptionsPanel, 'push');
+            app.LoadBrainMaskButton_TimeAlignment.ButtonPushedFcn = createCallbackFcn(app, @LoadBrainMaskButton_TimeAlignmentPushed, true);
+            app.LoadBrainMaskButton_TimeAlignment.Enable = 'off';
+            app.LoadBrainMaskButton_TimeAlignment.Position = [24 13 125 23];
+            app.LoadBrainMaskButton_TimeAlignment.Text = 'Load Brain Mask';
+
+            % Create MaskOutputCheckBox_TimeAlignment
+            app.MaskOutputCheckBox_TimeAlignment = uicheckbox(app.AlignmentOptionsPanel);
+            app.MaskOutputCheckBox_TimeAlignment.Text = 'Mask Output';
+            app.MaskOutputCheckBox_TimeAlignment.Position = [165 14 109 22];
+            app.MaskOutputCheckBox_TimeAlignment.Value = true;
 
             % Create ParameterMapsTab
             app.ParameterMapsTab = uitab(app.TabGroup);
@@ -9905,7 +10256,7 @@ classdef suMRak_exported < matlab.apps.AppBase
             app.VersionLabel.FontSize = 18;
             app.VersionLabel.FontAngle = 'italic';
             app.VersionLabel.Position = [1039 649 108 23];
-            app.VersionLabel.Text = 'version 1.1.0';
+            app.VersionLabel.Text = 'version 1.1.1';
 
             % Create AuthorsILabel
             app.AuthorsILabel = uilabel(app.AboutTab);
